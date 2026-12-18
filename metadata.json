@@ -1,0 +1,6 @@
+{
+  "name": "Pronostic Pro Score",
+  "description": "Algorithme de prédiction statistique Bet261 Virtuel Simple pour English League et Coupe d'Afrique des Nations avec cotes 1-100, scores exacts, G/NG, Over/Under et export PDF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
