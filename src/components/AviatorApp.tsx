@@ -4,9 +4,12 @@ import {
   Calculator,
   Clock,
   Download,
+  ExternalLink,
   History,
   ListChecks,
   Plane,
+  ShieldAlert,
+  Target,
   Timer,
   Trash2,
   Upload,
@@ -15,9 +18,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AnalysisSnapshot,
   AviatorTourColor,
+  BigOddsWatchResult,
   ObservationRecord,
   OffsetPredictionBox,
   RiskCategory,
+  SafeTargetMode,
 } from '../types/aviator';
 import {
   exportObservationsToCSV,
@@ -25,14 +30,22 @@ import {
   parseImportedFileContent,
 } from '../utils/aviatorExportImport';
 import {
+  AVIATOR_MULTIPLIER_BASE_URL,
+  AVIATOR_REFERENCE_CODE,
+  AVIATOR_REFERENCE_URL,
   AVIATOR_TIME_OFFSETS,
+  DEFAULT_SEED_OBSERVATIONS,
   classifyMultiplier,
+  computeAutoTimeCorrectionSec,
+  computeBigOddsWatch,
   computeDescriptiveAnalysis,
+  evaluatePreEntryMultiplier,
   formatFrenchDateTime,
   formatTimeHM,
   getFloatingCountdownState,
   parseMultiplierInput,
 } from '../utils/aviatorStatistics';
+import { ClockTimePickerModal } from './ClockTimePickerModal';
 
 interface AviatorAppProps {
   onBackToHub: () => void;
@@ -42,7 +55,9 @@ type AviatorTab = 'analyse' | 'observations' | 'historique';
 type CategoryFilter = 'ALL' | RiskCategory;
 
 const OBS_STORAGE_KEY = 'aviator_predution_observations_v1';
+const OBS_SEED_CLEARED_KEY = 'aviator_predution_seed_cleared_v1';
 const SNAPSHOTS_STORAGE_KEY = 'aviator_predution_history_v1';
+const BIG_ODDS_STORAGE_KEY = 'aviator_predution_big_odds_v1';
 export const GREEN_AVIATOR_LOGO_SRC = '/src/assets/images/green_aviator_plane_logo_1797362553714.jpg';
 
 function getCategoryStyle(category: RiskCategory): {
@@ -201,14 +216,26 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
   const [observations, setObservations] = useState<ObservationRecord[]>(() => {
     try {
       const saved = localStorage.getItem(OBS_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
+      const cleared = localStorage.getItem(OBS_SEED_CLEARED_KEY) === '1';
+      const existing: ObservationRecord[] = saved ? JSON.parse(saved) : [];
+      if (!Array.isArray(existing)) {
+        return cleared ? [] : [...DEFAULT_SEED_OBSERVATIONS];
       }
+      if (cleared) return existing;
+
+      // Merge any missing built-in seed observations without duplicates
+      const missing = DEFAULT_SEED_OBSERVATIONS.filter(
+        (seed) =>
+          !existing.some(
+            (e) =>
+              e.id === seed.id ||
+              (e.timeHM === seed.timeHM && Number(e.multiplier) === seed.multiplier)
+          )
+      );
+      return missing.length > 0 ? [...missing, ...existing] : existing;
     } catch {
-      // Ignore invalid storage
+      return [...DEFAULT_SEED_OBSERVATIONS];
     }
-    return [];
   });
 
   const [history, setHistory] = useState<AnalysisSnapshot[]>(() => {
@@ -244,12 +271,54 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
   const nowInitial = new Date();
   const [hourInput, setHourInput] = useState<string>(String(nowInitial.getHours()).padStart(2, '0'));
   const [minuteInput, setMinuteInput] = useState<string>(String(nowInitial.getMinutes()).padStart(2, '0'));
+  const [timePickerTarget, setTimePickerTarget] = useState<'analyse' | 'bigOdds' | null>(null);
   const [refMultiplierInput, setRefMultiplierInput] = useState<string>('2.00');
+  const [safeTargetMode, setSafeTargetMode] = useState<SafeTargetMode>('HIGH_X10');
+  const [prevRoundMultInput, setPrevRoundMultInput] = useState<string>('');
   const [analyseError, setAnalyseError] = useState<string | null>(null);
   const [isDirty, setIsDirty] = useState<boolean>(false);
   const [currentSnapshot, setCurrentSnapshot] = useState<AnalysisSnapshot | null>(null);
   const [selectedOffset, setSelectedOffset] = useState<number>(2);
   const [userPinnedOffset, setUserPinnedOffset] = useState<boolean>(false);
+
+  // Historique tab ONLY: Automatic Big Odds Watcher (x29+ -> x10000)
+  const [bigOddsHour, setBigOddsHour] = useState<string>(String(nowInitial.getHours()).padStart(2, '0'));
+  const [bigOddsMinute, setBigOddsMinute] = useState<string>(String(nowInitial.getMinutes()).padStart(2, '0'));
+  const [bigOddsMultInput, setBigOddsMultInput] = useState<string>('');
+  const [bigOddsSaved, setBigOddsSaved] = useState<BigOddsWatchResult[]>(() => {
+    try {
+      const saved = localStorage.getItem(BIG_ODDS_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore invalid storage
+    }
+    return [];
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(BIG_ODDS_STORAGE_KEY, JSON.stringify(bigOddsSaved));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [bigOddsSaved]);
+
+  const autoBigOddsResult = useMemo(() => {
+    const timeHM = formatTimeHM(bigOddsHour, bigOddsMinute);
+    const mult = parseMultiplierInput(bigOddsMultInput);
+    if (!timeHM || mult === null || mult < 29) return null;
+    return computeBigOddsWatch(timeHM, mult, observations);
+  }, [bigOddsHour, bigOddsMinute, bigOddsMultInput, observations]);
+
+  const autoCorrectionPreview = useMemo(() => {
+    const timeHM = formatTimeHM(hourInput, minuteInput);
+    const mult = parseMultiplierInput(refMultiplierInput);
+    if (!timeHM || mult === null) return 0;
+    return computeAutoTimeCorrectionSec(timeHM, mult, observations);
+  }, [hourInput, minuteInput, refMultiplierInput, observations]);
 
   // Live automatic 1-second clock for the 60s->0s Floating Countdown
   const [nowClock, setNowClock] = useState<Date>(() => new Date());
@@ -290,7 +359,14 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
       return;
     }
 
-    const snapshot = computeDescriptiveAnalysis(timeHM, refMult, observations);
+    const autoCorrection = computeAutoTimeCorrectionSec(timeHM, refMult, observations);
+    const snapshot = computeDescriptiveAnalysis(
+      timeHM,
+      refMult,
+      observations,
+      autoCorrection,
+      safeTargetMode
+    );
     const initialCountdown = getFloatingCountdownState(snapshot.offsetBoxes, new Date());
     setCurrentSnapshot(snapshot);
     setSelectedOffset(initialCountdown?.activeBox.offsetMinutes ?? snapshot.offsetBoxes[0]?.offsetMinutes ?? 2);
@@ -305,6 +381,11 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
 
   const handleClearObservations = () => {
     setObservations([]);
+    try {
+      localStorage.setItem(OBS_SEED_CLEARED_KEY, '1');
+    } catch {
+      // Ignore storage errors
+    }
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -489,43 +570,27 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
                 </div>
 
                 <div className="grid grid-cols-3 gap-3">
-                  <div>
-                    <label htmlFor="aviatorHour" className="block text-xs font-semibold text-violet-200 mb-1">
-                      Heure (HH)
-                    </label>
-                    <input
-                      id="aviatorHour"
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={2}
-                      value={hourInput}
-                      onChange={(e) => {
-                        setHourInput(e.target.value);
-                        setAnalyseError(null);
-                        if (currentSnapshot) setIsDirty(true);
-                      }}
-                      placeholder="12"
-                      className="w-full min-h-[46px] px-3 py-2 text-center font-mono text-base font-bold text-white bg-[#110920] border border-violet-700/70 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="aviatorMinute" className="block text-xs font-semibold text-violet-200 mb-1">
-                      Minute (MM)
-                    </label>
-                    <input
-                      id="aviatorMinute"
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={2}
-                      value={minuteInput}
-                      onChange={(e) => {
-                        setMinuteInput(e.target.value);
-                        setAnalyseError(null);
-                        if (currentSnapshot) setIsDirty(true);
-                      }}
-                      placeholder="02"
-                      className="w-full min-h-[46px] px-3 py-2 text-center font-mono text-base font-bold text-white bg-[#110920] border border-violet-700/70 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                    />
+                  <div className="col-span-2">
+                    <span className="block text-xs font-semibold text-violet-200 mb-1">
+                      Heure (H:M)
+                    </span>
+                    <button
+                      id="aviatorTimeTrigger"
+                      type="button"
+                      onClick={() => setTimePickerTarget('analyse')}
+                      aria-label="Choisir l'heure H:M sur l'horloge"
+                      className="w-full min-h-[46px] px-3 py-2 flex items-center justify-between gap-2 bg-[#110920] hover:bg-[#1a0f30] border border-violet-700/70 hover:border-teal-400/70 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-2 font-mono text-lg font-bold text-white tracking-wider">
+                        <Clock className="w-4 h-4 text-teal-400 shrink-0" />
+                        <span>
+                          {hourInput.padStart(2, '0')}:{minuteInput.padStart(2, '0')}
+                        </span>
+                      </span>
+                      <span className="text-[11px] font-semibold text-teal-300/90">
+                        Tsindrio
+                      </span>
+                    </button>
                   </div>
                   <div>
                     <label htmlFor="aviatorRefMult" className="block text-xs font-semibold text-violet-200 mb-1">
@@ -577,6 +642,63 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
                   </div>
                   <div className="px-2.5 py-1.5 rounded-lg bg-blue-950/60 border border-blue-500/40 text-blue-200">
                     BLEU : ≤ 49%
+                  </div>
+                </div>
+
+                {/* Automatic Time Correction (lera) — no manual -1s/+1s needed */}
+                <div className="p-3 rounded-xl bg-[#110920] border border-emerald-500/35 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-bold text-emerald-200">
+                      Correction lera · Automatique
+                    </div>
+                    <div className="text-[10px] text-violet-300 truncate">
+                      Manitsy ora ho azy araka ny H:M, cote sy observations
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-emerald-950/80 border border-emerald-400/50 font-mono text-xs font-extrabold text-emerald-300 tabular-nums shrink-0">
+                    Auto {autoCorrectionPreview > 0 ? `+${autoCorrectionPreview}` : autoCorrectionPreview}s
+                  </span>
+                </div>
+
+                {/* Mode de cible: HIGH_X10 (10/20/40+) vs Classique */}
+                <div className="p-3 rounded-xl bg-[#110920] border border-pink-500/35 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-pink-200">
+                      Profil Safe Cible
+                    </span>
+                    <span className="text-[10px] font-mono text-violet-300">
+                      {safeTargetMode === 'HIGH_X10' ? 'Min x10 · Moy x30 · Ris x50+' : 'Classique x2–x8'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSafeTargetMode('HIGH_X10');
+                        if (currentSnapshot) setIsDirty(true);
+                      }}
+                      className={`min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                        safeTargetMode === 'HIGH_X10'
+                          ? 'bg-pink-600 border-pink-400 text-white'
+                          : 'bg-violet-950/60 border-violet-800/70 text-violet-300 hover:text-white'
+                      }`}
+                    >
+                      Mode x10+ (10/30/50+)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSafeTargetMode('CLASSIQUE');
+                        if (currentSnapshot) setIsDirty(true);
+                      }}
+                      className={`min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                        safeTargetMode === 'CLASSIQUE'
+                          ? 'bg-emerald-600 border-emerald-400 text-white'
+                          : 'bg-violet-950/60 border-violet-800/70 text-violet-300 hover:text-white'
+                      }`}
+                    >
+                      Classique (x2–x8)
+                    </button>
                   </div>
                 </div>
 
@@ -674,24 +796,76 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
                     </div>
                   )}
 
-                  {/* BLEU-ONLY Rafale Warning Banner (STRICTLY only when activeBox is BLEU) */}
-                  {activeBox.tourColor === 'BLEU' && (
+                  {/* BLEU or RAFALE No-Entry Warning Banner + Next Good Recovery Entry Detection */}
+                  {(activeBox.tourColor === 'BLEU' || activeBox.isNoEntryRafale) && (
                     <div
                       role="alert"
-                      className="p-3.5 rounded-xl bg-blue-950/90 border-2 border-blue-400/80 text-blue-100 flex items-start gap-2.5 text-xs"
+                      className="p-3.5 rounded-xl bg-blue-950/90 border-2 border-blue-400/80 text-blue-100 space-y-2.5 text-xs"
                     >
-                      <AlertTriangle className="w-4 h-4 text-blue-300 shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-extrabold text-blue-200">
-                          Fampitandremana Rafale · Tour BLEU ({activeBox.tourPct.toFixed(1)}%)
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle className="w-4 h-4 text-blue-300 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-extrabold text-blue-200">
+                            {activeBox.tourColor === 'BLEU'
+                              ? `Fampitandremana Rafale · Tour BLEU (${activeBox.tourPct.toFixed(1)}%)`
+                              : `Tandremo Rafale (4 tours/mn) · Base ${activeBox.label}`}
+                          </div>
+                          <div className="mt-0.5 font-medium text-blue-100">
+                            Nahena ny Safe eto (latsaky ny x10+) satria ratsy ny tour. Aleo tsy miditra fa miandry{' '}
+                            <strong className="text-white underline">
+                              Bleu {activeBox.recommendedSkipBleuCount ?? activeBox.bleuSkipCount ?? 3}
+                            </strong>{' '}
+                            aloha!
+                          </div>
                         </div>
-                        <div className="mt-0.5 font-medium text-blue-100">
-                          Ratsiratsy ny tour ao anatin'ity boaty manga ity : miala{' '}
-                          <strong className="text-white underline">
-                            Bleu {activeBox.bleuSkipCount ?? 3}
-                          </strong>{' '}
-                          aloha ao anatin'ny rafale vao miditra!
+                      </div>
+
+                      {activeBox.nextGoodEntryOffsetMinutes && activeBox.nextGoodEntryTimeHMS && (
+                        <div className="p-2.5 rounded-lg bg-emerald-950/75 border border-emerald-400/60 flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-[11px] text-emerald-100">
+                            <span className="font-bold text-emerald-300">Tour idirana aorian&apos;ity tour ratsy ity :</span>{' '}
+                            <span className="font-mono font-extrabold text-white">
+                              +{activeBox.nextGoodEntryOffsetMinutes}mn ({activeBox.nextGoodEntryTimeHMS})
+                            </span>{' '}
+                            · {activeBox.nextGoodEntryColor} {activeBox.nextGoodEntryPct?.toFixed(0)}%
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedOffset(activeBox.nextGoodEntryOffsetMinutes!);
+                              setUserPinnedOffset(true);
+                            }}
+                            className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold cursor-pointer shrink-0"
+                          >
+                            Jereo +{activeBox.nextGoodEntryOffsetMinutes}mn
+                          </button>
                         </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Reinforced Entry-Time Window (±4s) & Rafale Shield */}
+                  {activeBox.rafaleStatus && (
+                    <div
+                      className={`p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                        activeBox.rafaleStatus === 'CLEAR'
+                          ? 'bg-emerald-950/65 border-emerald-400/65 text-emerald-50'
+                          : activeBox.rafaleStatus === 'CAUTION'
+                            ? 'bg-amber-950/55 border-amber-400/60 text-amber-50'
+                            : 'bg-rose-950/65 border-rose-400/65 text-rose-50'
+                      }`}
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="font-extrabold flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5 shrink-0" />
+                          <span>{activeBox.entryCheckTitle}</span>
+                        </div>
+                        <div className="text-[11px] text-white/85 leading-snug">
+                          {activeBox.entryCheckDetail}
+                        </div>
+                      </div>
+                      <div className="px-2.5 py-1 rounded-lg bg-black/30 border border-white/15 font-mono text-[11px] font-bold shrink-0">
+                        ±4s : {activeBox.entryTightStartHMS ?? activeBox.predictedTimeHMS}–{activeBox.entryTightEndHMS ?? activeBox.predictedTimeHMS}
                       </div>
                     </div>
                   )}
@@ -699,7 +873,7 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
                   {/* LARGE ROUND CIRCLE (Ronde lehibe) with Minimum %, Moyen Safe %, Risque % */}
                   <div className="flex flex-col items-center text-center space-y-4 py-2">
                     <div
-                      className={`w-64 h-64 sm:w-72 sm:h-72 rounded-full bg-gradient-to-b ${activeTourStyle.circle} text-white ring-4 shadow-xl flex flex-col items-center justify-center px-6 space-y-2.5`}
+                      className={`w-64 h-64 sm:w-72 sm:h-72 rounded-full bg-gradient-to-b ${activeTourStyle.circle} text-white ring-4 shadow-xl flex flex-col items-center justify-center px-6 space-y-2`}
                     >
                       <div className="space-y-0.5">
                         <div className="text-[11px] font-bold uppercase tracking-wider text-white/90">
@@ -710,35 +884,165 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
                         </div>
                       </div>
 
-                      <div className="w-full space-y-2 text-center font-mono">
-                        <div className="pb-1.5 border-b border-white/15">
-                          <div className="text-[11px] font-sans font-semibold text-emerald-200">
-                            Minimum Safe
+                      <div className="w-full space-y-1.5 text-center font-mono">
+                        <div className="pb-1 border-b border-white/15">
+                          <div className="text-[10px] font-sans font-semibold text-emerald-200">
+                            {activeBox.safeTargetMode === 'HIGH_X10'
+                              ? activeBox.minimumSafeMultiplier >= 10
+                                ? 'Minimum (x10–x12)'
+                                : 'Minimum (Nahena prudent)'
+                              : 'Minimum Safe'}
                           </div>
                           <div className="text-lg sm:text-xl font-extrabold text-white">
                             {activeBox.minimumSafeMultiplier.toFixed(2)}x · {activeBox.minimumSafePct.toFixed(1)}%
+                            {activeBox.safeTargetMode === 'HIGH_X10' && (
+                              <span className="text-[10px] font-sans font-semibold text-white/75 ml-1">sig</span>
+                            )}
                           </div>
                         </div>
 
-                        <div className="pb-1.5 border-b border-white/15">
-                          <div className="text-[11px] font-sans font-semibold text-amber-200">
-                            Moyen Safe
+                        <div className="pb-1 border-b border-white/15">
+                          <div className="text-[10px] font-sans font-semibold text-amber-200">
+                            {activeBox.safeTargetMode === 'HIGH_X10'
+                              ? activeBox.moyenSafeMultiplier >= 30
+                                ? 'Moyen (Cible x30+)'
+                                : 'Moyen (Nahena prudent)'
+                              : 'Moyen Safe'}
                           </div>
                           <div className="text-lg sm:text-xl font-extrabold text-amber-300">
                             {activeBox.moyenSafeMultiplier.toFixed(2)}x · {activeBox.moyenSafePct.toFixed(1)}%
+                            {activeBox.safeTargetMode === 'HIGH_X10' && (
+                              <span className="text-[10px] font-sans font-semibold text-white/75 ml-1">sig</span>
+                            )}
                           </div>
                         </div>
 
                         <div>
-                          <div className="text-[11px] font-sans font-semibold text-rose-200">
-                            Risque
+                          <div className="text-[10px] font-sans font-semibold text-rose-200">
+                            {activeBox.safeTargetMode === 'HIGH_X10'
+                              ? activeBox.risqueMultiplier >= 50
+                                ? 'Risque (Cible x50+)'
+                                : 'Risque (Nahena prudent)'
+                              : 'Risque'}
                           </div>
                           <div className="text-lg sm:text-xl font-extrabold text-rose-300">
                             {activeBox.risqueMultiplier.toFixed(2)}x · {activeBox.risquePct.toFixed(1)}%
+                            {activeBox.safeTargetMode === 'HIGH_X10' && (
+                              <span className="text-[10px] font-sans font-semibold text-white/75 ml-1">sig</span>
+                            )}
                           </div>
                         </div>
                       </div>
                     </div>
+
+                    {/* Honest ~90% RNG reference pill (1.08x) so users never mistake x10+ for 90% */}
+                    <div className="w-full max-w-md px-3 py-2 rounded-lg bg-emerald-950/55 border border-emerald-400/50 text-[11px] text-emerald-100 flex items-center justify-between gap-2">
+                      <span>
+                        <strong className="text-emerald-300">Réf ~90% marina (RNG) :</strong> mise sécurité
+                      </span>
+                      <span className="font-mono font-extrabold text-white px-2 py-0.5 rounded bg-black/30 border border-emerald-400/40 shrink-0">
+                        {(activeBox.honest90RefMultiplier ?? 1.08).toFixed(2)}x (~89.8%)
+                      </span>
+                    </div>
+
+                    {activeBox.safeTargetMode === 'HIGH_X10' && (
+                      <div className="w-full max-w-md px-3 py-2 rounded-lg bg-amber-950/45 border border-amber-500/40 text-[11px] text-amber-100 leading-snug">
+                        <strong className="text-amber-200">Fanamarihana marina :</strong> Ny{' '}
+                        <span className="font-mono">sig %</span> dia signal fidirana (≥50% tour tsara, &lt;50% tour ratsy/miala), fa ny{' '}
+                        <strong>réf RNG marina</strong> dia{' '}
+                        <span className="font-mono">
+                          ~{activeBox.minTheoreticalPct?.toFixed(1) ?? '9.7'}% / ~{activeBox.moyenTheoreticalPct?.toFixed(1) ?? '3.2'}% / ~{activeBox.risqueTheoreticalPct?.toFixed(1) ?? '1.9'}%
+                        </span>
+                        . Ampiasao mise voafetra foana.
+                      </div>
+                    )}
+
+                    {/* Pre-Entry Multiplier Discipline Filter (tour juste avant entrée) */}
+                    {(() => {
+                      const prevParsed = parseMultiplierInput(prevRoundMultInput);
+                      const guidance = evaluatePreEntryMultiplier(
+                        prevParsed,
+                        activeBox.tourColor,
+                        activeBox.recommendedSkipBleuCount ?? activeBox.bleuSkipCount,
+                        Boolean(activeBox.isNoEntryRafale)
+                      );
+                      const boxTone =
+                        guidance.status === 'SKIP_BIG_HIT'
+                          ? 'bg-rose-950/65 border-rose-400/65 text-rose-50'
+                          : guidance.status === 'SKIP_RAFALE'
+                            ? 'bg-blue-950/70 border-blue-400/65 text-blue-50'
+                            : guidance.status === 'NORMAL'
+                              ? 'bg-emerald-950/60 border-emerald-400/60 text-emerald-50'
+                              : guidance.status === 'PRUDENT'
+                                ? 'bg-amber-950/55 border-amber-400/60 text-amber-50'
+                                : 'bg-[#110920] border-violet-700/60 text-violet-100';
+                      const pillTone =
+                        guidance.status === 'SKIP_BIG_HIT'
+                          ? 'bg-rose-500/25 border-rose-400/60 text-rose-200'
+                          : guidance.status === 'SKIP_RAFALE'
+                            ? 'bg-blue-500/25 border-blue-400/60 text-blue-200'
+                            : guidance.status === 'NORMAL'
+                              ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                              : guidance.status === 'PRUDENT'
+                                ? 'bg-amber-500/25 border-amber-400/60 text-amber-200'
+                                : 'bg-violet-500/20 border-violet-400/40 text-violet-200';
+                      return (
+                        <div className={`w-full max-w-md p-3.5 rounded-xl border text-left space-y-2.5 ${boxTone}`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-white">
+                              Tour teo alohan&apos;ny hidirana (Filtre x2 / x4 / x8+)
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-full border text-[9px] font-mono font-extrabold ${pillTone}`}>
+                              {guidance.badgeLabel}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {[
+                              { label: 'Tsy misy', val: '' },
+                              { label: '<2x (Bleu)', val: '1.45' },
+                              { label: '2x–3.99x', val: '2.80' },
+                              { label: '4x–7.99x', val: '5.50' },
+                              { label: '≥8x+', val: '9.50' },
+                            ].map((opt) => {
+                              const active = prevRoundMultInput === opt.val;
+                              return (
+                                <button
+                                  key={opt.label}
+                                  type="button"
+                                  onClick={() => setPrevRoundMultInput(opt.val)}
+                                  className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border cursor-pointer transition-colors ${
+                                    active
+                                      ? 'bg-white/20 border-white text-white'
+                                      : 'bg-black/25 border-white/15 text-violet-200 hover:border-white/40'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={prevRoundMultInput}
+                              onChange={(e) => setPrevRoundMultInput(e.target.value)}
+                              placeholder="Ex: 6.2"
+                              aria-label="Cote du tour précédent avant entrée"
+                              className="w-20 px-2 py-1 rounded-md bg-black/35 border border-white/20 text-[11px] font-mono text-white text-center focus:outline-none focus:ring-1 focus:ring-emerald-400"
+                            />
+                          </div>
+
+                          <div className="space-y-0.5">
+                            <div className="text-xs font-extrabold text-white">
+                              {guidance.actionTitle}
+                            </div>
+                            <div className="text-[11px] text-white/85 leading-snug">
+                              {guidance.detailText}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Confiance Indice Directly Underneath the Large Circle */}
                     <div className="w-full max-w-md p-3.5 rounded-xl bg-[#110920] border border-emerald-500/40 flex items-center justify-between gap-4">
@@ -824,15 +1128,356 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
                               </div>
                             </div>
 
+                            {/* Recovery entry indicator after bad/rafale tours */}
+                            {box.isRecoveryEntry && box.tourColor !== 'BLEU' && (
+                              <div className="mt-1 px-2 py-0.5 rounded-md bg-emerald-950/85 border border-emerald-400/65 text-[10px] font-bold text-emerald-200 leading-snug">
+                                Idirana (Rebond tsara)
+                              </div>
+                            )}
+
                             {/* Warning strictly inside BLEU boxes only */}
                             {box.tourColor === 'BLEU' && (
                               <div className="mt-1.5 px-2 py-1 rounded-md bg-blue-950/90 border border-blue-400/70 text-[10px] font-bold text-blue-200 leading-snug">
-                                Tandremo Rafale : miala Bleu {box.bleuSkipCount ?? 3} vao miditra
+                                Tandremo Rafale : miala Bleu {box.bleuSkipCount ?? 3}
+                                {box.nextGoodEntryOffsetMinutes
+                                  ? ` · Rebond +${box.nextGoodEntryOffsetMinutes}mn`
+                                  : ' vao miditra'}
                               </div>
                             )}
                           </button>
                         );
                       })}
+                    </div>
+                  </div>
+                  {/* Cibles Gros Rose / Vert Dynamiques (x10+ -> Rose +40x -> Vert +50x -> x1000) & Analyse Tour Cible */}
+                  <div className="p-4 rounded-xl bg-[#110920] border border-pink-500/40 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-bold uppercase tracking-wider text-pink-300 flex items-center gap-1.5">
+                          <Target className="w-3.5 h-3.5 text-pink-300" />
+                          <span>Cote Cible Dynamique · Gros Rose +40x &amp; Vert +50x</span>
+                        </h4>
+                        <p className="text-[11px] text-violet-300 mt-0.5">
+                          Fenêtre lera azo antoka ({activeBox.timeCorrectionSec ? `${activeBox.timeCorrectionSec > 0 ? '+' : ''}${activeBox.timeCorrectionSec}s` : '±6s'}) :{' '}
+                          <strong className="font-mono text-emerald-300">
+                            {activeBox.entryWindowStartHMS ?? activeBox.predictedTimeHMS} – {activeBox.entryWindowEndHMS ?? activeBox.predictedTimeHMS}
+                          </strong>
+                        </p>
+                      </div>
+                      <span className="px-2 py-0.5 rounded-full bg-pink-950/80 border border-pink-400/50 text-[10px] font-mono font-bold text-pink-200">
+                        {activeBox.label} · {activeBox.tourColor}
+                      </span>
+                    </div>
+
+                    {/* Dynamic Recommended Target Banner (scales up on assured rounds, reduces on risky rounds) */}
+                    {activeBox.dynamicTarget && (() => {
+                      const dt = activeBox.dynamicTarget;
+                      const isHigh = dt.level === 'ASSURE';
+                      const isReduced = dt.level === 'RISQUE_REDUIT';
+                      const bannerClass = isHigh
+                        ? 'bg-emerald-950/60 border-emerald-400/60 text-emerald-50'
+                        : isReduced
+                          ? 'bg-rose-950/65 border-rose-400/65 text-rose-50'
+                          : 'bg-amber-950/55 border-amber-400/55 text-amber-50';
+                      const badgeClass = isHigh
+                        ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                        : isReduced
+                          ? 'bg-rose-500/25 border-rose-400/60 text-rose-200'
+                          : 'bg-amber-500/25 border-amber-400/60 text-amber-200';
+                      const multClass = isHigh
+                        ? 'text-emerald-300'
+                        : isReduced
+                          ? 'text-rose-300'
+                          : 'text-amber-300';
+
+                      return (
+                        <div className={`p-3 rounded-xl border space-y-2 ${bannerClass}`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className={`px-2 py-0.5 rounded-full border text-[10px] font-mono font-extrabold ${badgeClass}`}>
+                              {dt.badgeLabel}
+                            </span>
+                            {dt.isScaledFromObservations && dt.nearbyMaxMultiplier !== null && (
+                              <span className="text-[10px] font-mono text-pink-200">
+                                Base obs max : {dt.nearbyMaxMultiplier.toFixed(2)}x
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2.5 pt-1">
+                            <div className="p-2 rounded-lg bg-black/25 border border-white/10">
+                              <div className="text-[10px] text-violet-200">
+                                {isReduced ? 'Cible nahena (prudent)' : 'Cible Gros Cote dynamique'}
+                              </div>
+                              <div className={`text-lg sm:text-xl font-extrabold font-mono ${multClass}`}>
+                                {dt.primaryTargetMultiplier.toFixed(2)}x
+                              </div>
+                              <div className="text-[10px] font-semibold text-white/90">
+                                {dt.grosCoteLabel}
+                              </div>
+                            </div>
+                            <div className="p-2 rounded-lg bg-black/25 border border-white/10">
+                              <div className="text-[10px] text-violet-200">
+                                Sécurité (Mise 1)
+                              </div>
+                              <div className="text-lg sm:text-xl font-extrabold font-mono text-white">
+                                {dt.backupTargetMultiplier.toFixed(2)}x
+                              </div>
+                              <div className="text-[10px] text-emerald-200 truncate">
+                                {isReduced ? 'Ahena / miala haingana' : 'Cashout fiarovana aloha'}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="text-[11px] leading-snug text-white/90">
+                            {dt.reasonText}
+                          </div>
+                          <div className="text-[10px] font-mono text-white/80">
+                            {dt.stakeAdvice}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {activeBox.antiLossTip && (
+                      <div className="p-2.5 rounded-lg bg-amber-950/45 border border-amber-500/40 text-[11px] text-amber-100 flex items-start gap-2">
+                        <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                        <span>{activeBox.antiLossTip}</span>
+                      </div>
+                    )}
+
+                    {/* Dynamic Tiers Grid (5 tiers including Rose +40x and Vert +50x) */}
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                      {(activeBox.targetTiers ?? []).map((tier) => {
+                        const isPriority = tier.status === 'PRIORITAIRE';
+                        const isReduit = tier.status === 'REDUIT';
+                        const cardClass = isPriority
+                          ? 'bg-pink-950/45 border-pink-400/80 ring-1 ring-pink-400/40'
+                          : isReduit
+                            ? 'bg-[#140c24] border-blue-800/60 opacity-80'
+                            : 'bg-[#190F2D] border-violet-700/60';
+                        const statusBadge =
+                          tier.status === 'PRIORITAIRE'
+                            ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/60'
+                            : tier.status === 'REDUIT'
+                              ? 'bg-rose-500/20 text-rose-200 border-rose-400/40'
+                              : tier.status === 'EXTREME'
+                                ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
+                                : 'bg-amber-500/15 text-amber-200 border-amber-400/40';
+                        const statusLabel =
+                          tier.status === 'PRIORITAIRE'
+                            ? 'CIBLE'
+                            : tier.status === 'REDUIT'
+                              ? 'RÉDUIT'
+                              : tier.status === 'EXTREME'
+                                ? 'RARE'
+                                : 'PRUDENT';
+
+                        return (
+                          <div
+                            key={tier.label}
+                            className={`p-2.5 rounded-lg border space-y-1 transition-all ${cardClass}`}
+                          >
+                            <div className="flex items-center justify-between gap-1 font-mono">
+                              <span className="text-xs font-extrabold text-pink-200 truncate">
+                                {tier.label}
+                              </span>
+                              {tier.status && (
+                                <span className={`px-1 py-0.2 rounded border text-[9px] font-bold shrink-0 ${statusBadge}`}>
+                                  {statusLabel}
+                                </span>
+                              )}
+                            </div>
+
+                            {typeof tier.dynamicSignalPct === 'number' && (
+                              <div className="space-y-0.5">
+                                <div className="flex items-center justify-between text-[10px] font-mono">
+                                  <span className="text-violet-300">Signal</span>
+                                  <span className={isPriority ? 'text-emerald-300 font-bold' : isReduit ? 'text-rose-300' : 'text-amber-200'}>
+                                    {tier.dynamicSignalPct.toFixed(1)}%
+                                  </span>
+                                </div>
+                                <div className="w-full h-1.5 rounded-full bg-black/40 overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full ${
+                                      isPriority ? 'bg-emerald-400' : isReduit ? 'bg-rose-400/70' : 'bg-pink-400'
+                                    }`}
+                                    style={{ width: `${Math.min(100, Math.max(4, tier.dynamicSignalPct))}%` }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="text-[10px] font-mono text-emerald-300">
+                              {tier.observedPct !== null
+                                ? `${tier.observedCount}/${currentSnapshot.totalObservations} obs (${tier.observedPct.toFixed(1)}%)`
+                                : `~${tier.theoreticalPct}% réf`}
+                            </div>
+                            <div className="text-[10px] text-violet-300 leading-snug">
+                              {tier.riskNote}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Analyse Tour Cible (Placement inside 1 minute: 2, 3, or 4 tours in a rafale) */}
+                    {activeBox.minuteTourAnalysis && (() => {
+                      const mta = activeBox.minuteTourAnalysis;
+                      const isRafale = mta.paceMode === 'RAFALE_4';
+                      return (
+                        <div className="pt-3 border-t border-violet-800/70 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <h5 className="text-xs font-bold uppercase tracking-wider text-emerald-300">
+                                Analyse Tour Cible · Place ao anatin&apos;ny 1 mn ({mta.toursInMinute} tours)
+                              </h5>
+                              <p className="text-[11px] text-violet-200 mt-0.5 leading-snug">
+                                {mta.summaryText}
+                              </p>
+                            </div>
+                            <span
+                              className={`px-2.5 py-0.5 rounded-full border text-[10px] font-mono font-extrabold shrink-0 ${
+                                isRafale
+                                  ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                                  : 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
+                              }`}
+                            >
+                              {mta.paceLabel}
+                            </span>
+                          </div>
+
+                          <div
+                            className={`grid gap-2 ${
+                              mta.toursInMinute === 4
+                                ? 'grid-cols-2 sm:grid-cols-4'
+                                : mta.toursInMinute === 2
+                                  ? 'grid-cols-2'
+                                  : 'grid-cols-1 sm:grid-cols-3'
+                            }`}
+                          >
+                            {mta.slots.map((slot) => {
+                              const slotClass = slot.isTargetSlot
+                                ? 'bg-emerald-950/75 border-emerald-400 ring-2 ring-emerald-500/35'
+                                : slot.role === 'EVITER_RAFALE'
+                                  ? 'bg-blue-950/55 border-blue-500/45'
+                                  : 'bg-[#190F2D] border-violet-700/60';
+                              const pillClass = slot.isTargetSlot
+                                ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/60'
+                                : slot.role === 'EVITER_RAFALE'
+                                  ? 'bg-blue-500/20 text-blue-200 border-blue-400/50'
+                                  : 'bg-violet-500/20 text-violet-200 border-violet-400/40';
+                              return (
+                                <div
+                                  key={slot.tourNumber}
+                                  className={`p-2.5 rounded-lg border space-y-1.5 ${slotClass}`}
+                                >
+                                  <div className="flex items-center justify-between gap-1 font-mono">
+                                    <span className={`text-xs font-extrabold ${slot.isTargetSlot ? 'text-emerald-300' : 'text-white'}`}>
+                                      Tour {slot.tourNumber}/{mta.toursInMinute}
+                                    </span>
+                                    <span className={`text-[10px] font-bold ${slot.isTargetSlot ? 'text-emerald-200' : 'text-violet-300'}`}>
+                                      {slot.signalPct.toFixed(0)}%
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] font-mono text-white/90">
+                                    {slot.timeWindowHMS}
+                                  </div>
+                                  <span className={`inline-block px-1.5 py-0.5 rounded border text-[9px] font-bold ${pillClass}`}>
+                                    {slot.roleLabel}
+                                  </span>
+                                  <div className="w-full h-1.5 rounded-full bg-black/40 overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full ${
+                                        slot.isTargetSlot
+                                          ? 'bg-emerald-400'
+                                          : slot.role === 'EVITER_RAFALE'
+                                            ? 'bg-blue-400/75'
+                                            : 'bg-violet-400/70'
+                                      }`}
+                                      style={{ width: `${Math.min(100, Math.max(8, slot.signalPct))}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {/* Unified Multi-Base Synthesis (all 5 internal bases combined into one reading) */}
+                    {activeBox.multiBaseSynthesis && (() => {
+                      const mbs = activeBox.multiBaseSynthesis;
+                      const barClass =
+                        mbs.verdict === 'FORT'
+                          ? 'bg-emerald-950/60 border-emerald-400/60'
+                          : mbs.verdict === 'EVITER'
+                            ? 'bg-rose-950/60 border-rose-400/60'
+                            : 'bg-amber-950/50 border-amber-400/50';
+                      const pillClass =
+                        mbs.verdict === 'FORT'
+                          ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                          : mbs.verdict === 'EVITER'
+                            ? 'bg-rose-500/25 border-rose-400/60 text-rose-200'
+                            : 'bg-amber-500/25 border-amber-400/60 text-amber-200';
+                      return (
+                        <div className={`p-3 rounded-xl border space-y-2 ${barClass}`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className={`px-2 py-0.5 rounded-full border text-[10px] font-mono font-extrabold ${pillClass}`}>
+                                {mbs.verdictLabel}
+                              </span>
+                            </div>
+                            <span className="font-mono text-xs font-extrabold text-white">
+                              Alignement : {mbs.combinedScore.toFixed(1)}%
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-white/90 leading-snug">
+                            {mbs.summaryText}
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {mbs.factors.map((f) => (
+                              <span
+                                key={f.label}
+                                className={`px-2 py-0.5 rounded-md border text-[10px] font-mono ${
+                                  f.aligned
+                                    ? 'bg-emerald-950/75 border-emerald-400/50 text-emerald-200'
+                                    : 'bg-black/30 border-white/15 text-violet-300'
+                                }`}
+                              >
+                                {f.aligned ? '✓' : '·'} {f.label}: {f.valueLabel}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {/* Reference Source Bar */}
+                    <div className="pt-2 border-t border-violet-800/60 flex flex-wrap items-center justify-between gap-2 text-[10px] text-violet-300">
+                      <span className="font-mono truncate">
+                        Base : <strong className="text-violet-100">{AVIATOR_REFERENCE_CODE}</strong>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-3 shrink-0">
+                        <a
+                          href={AVIATOR_MULTIPLIER_BASE_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-pink-300 hover:text-pink-200 underline"
+                        >
+                          <span>Base multiplicateur</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <a
+                          href={AVIATOR_REFERENCE_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200 underline"
+                        >
+                          <span>Voir référence Prezi</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
                     </div>
                   </div>
                 </>
@@ -995,14 +1640,255 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
         )}
 
         {activeTab === 'historique' && (
-          <section className="bg-[#1A1032] border border-violet-800/60 rounded-2xl p-5 sm:p-6 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <h2 className="text-lg font-bold text-white">Historique des Analyses</h2>
-                <p className="text-xs text-violet-300">
-                  {history.length} analyse(s) enregistrée(s)
-                </p>
+          <div className="space-y-6">
+            {/* Dedicated Historique-ONLY Box: Automatic Big Odds Watcher (x29+ -> x10000) */}
+            <section className="bg-[#1A1032] border border-pink-500/50 rounded-2xl p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base sm:text-lg font-bold text-pink-200 flex items-center gap-2">
+                    <Target className="w-4 h-4 text-pink-400" />
+                    <span>Fiambenana Gros Cote (x29+ → x10000)</span>
+                  </h2>
+                  <p className="text-xs text-violet-300 mt-0.5">
+                    Ampidiro eto ny cote lehibe hitanao tao amin&apos;ny historique BET261 : analyse automatique avy hatrany mampiseho lera 3 (H:M) manaraka.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const d = new Date();
+                    setBigOddsHour(String(d.getHours()).padStart(2, '0'));
+                    setBigOddsMinute(String(d.getMinutes()).padStart(2, '0'));
+                  }}
+                  className="min-h-[34px] px-2.5 text-xs font-semibold text-emerald-300 hover:text-emerald-200 bg-emerald-950/60 border border-emerald-700/50 rounded-lg inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>Maintenant</span>
+                </button>
               </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 items-end">
+                <div className="col-span-2">
+                  <span className="block text-[11px] font-semibold text-violet-200 mb-1">
+                    Heure (H:M)
+                  </span>
+                  <button
+                    id="bigOddsTimeTrigger"
+                    type="button"
+                    onClick={() => setTimePickerTarget('bigOdds')}
+                    aria-label="Choisir l'heure H:M pour Gros Cote sur l'horloge"
+                    className="w-full min-h-[44px] px-3 py-2 flex items-center justify-between gap-2 bg-[#110920] hover:bg-[#1a0f30] border border-violet-700/70 hover:border-teal-400/70 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500 cursor-pointer transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-2 font-mono text-base font-bold text-white tracking-wider">
+                      <Clock className="w-4 h-4 text-teal-400 shrink-0" />
+                      <span>
+                        {bigOddsHour.padStart(2, '0')}:{bigOddsMinute.padStart(2, '0')}
+                      </span>
+                    </span>
+                    <span className="text-[11px] font-semibold text-teal-300/90">
+                      Tsindrio
+                    </span>
+                  </button>
+                </div>
+                <div className="col-span-2">
+                  <label htmlFor="bigOddsMult" className="block text-[11px] font-semibold text-pink-200 mb-1">
+                    Cote référence Gros Cote (≥ 29x)
+                  </label>
+                  <input
+                    id="bigOddsMult"
+                    type="text"
+                    inputMode="decimal"
+                    value={bigOddsMultInput}
+                    onChange={(e) => setBigOddsMultInput(e.target.value)}
+                    placeholder="Ex: 29, 85.4, 520, 10000"
+                    className="w-full min-h-[44px] px-3 py-2 text-center font-mono text-base font-bold text-pink-300 bg-[#110920] border border-pink-500/70 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+                  />
+                </div>
+              </div>
+
+              {bigOddsMultInput.trim() !== '' && !autoBigOddsResult && (
+                <div className="p-2.5 rounded-lg bg-amber-950/60 border border-amber-500/45 text-xs text-amber-200">
+                  Ampidiro cote référence <strong>≥ 29.00x</strong> (hatramin&apos;ny <strong>10000+</strong>) sy ora HH:MM marina mba hamoahana automatique ny lera 3 manaraka.
+                </div>
+              )}
+
+              {autoBigOddsResult && (
+                <div className="space-y-3 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <span className="inline-block px-2 py-0.5 rounded-full bg-pink-500/20 border border-pink-400/50 text-[10px] font-mono font-bold text-pink-200">
+                        {autoBigOddsResult.categoryLabel}
+                      </span>
+                      <p className="text-xs text-violet-200 leading-snug pt-1">
+                        {autoBigOddsResult.summaryText}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBigOddsSaved((prev) => [
+                          autoBigOddsResult,
+                          ...prev.filter(
+                            (p) =>
+                              !(
+                                p.referenceTimeHM === autoBigOddsResult.referenceTimeHM &&
+                                p.referenceMultiplier === autoBigOddsResult.referenceMultiplier
+                              )
+                          ).slice(0, 14),
+                        ]);
+                      }}
+                      className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-white bg-pink-600 hover:bg-pink-500 rounded-lg cursor-pointer shrink-0"
+                    >
+                      Enregistrer
+                    </button>
+                  </div>
+
+                  {/* 3 Upcoming Target H:M Hours */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {autoBigOddsResult.slots.map((slot) => {
+                      const isAvoid = slot.entryStatus === 'AVOID_RISK' || slot.confidencePct < 50;
+                      const isPrimary = slot.slotNumber === 2 && !isAvoid;
+                      return (
+                        <div
+                          key={slot.slotNumber}
+                          className={`p-3.5 rounded-xl border space-y-2 ${
+                            isAvoid
+                              ? 'bg-rose-950/45 border-rose-500/60'
+                              : isPrimary
+                                ? 'bg-emerald-950/60 border-emerald-400/75 ring-1 ring-emerald-400/40'
+                                : 'bg-[#110920] border-violet-700/70'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 text-[10px] font-mono">
+                            <span className={`font-bold ${isAvoid ? 'text-rose-300' : isPrimary ? 'text-emerald-300' : 'text-pink-300'}`}>
+                              Lera {slot.slotNumber} (
+                              {slot.windowEndOffsetMinutes
+                                ? `+${slot.offsetMinutes}→+${slot.windowEndOffsetMinutes}mn`
+                                : `+${slot.offsetMinutes}mn`}
+                              )
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded border font-bold ${
+                                isAvoid
+                                  ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
+                                  : 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                              }`}
+                            >
+                              {slot.confidencePct.toFixed(1)}% sig
+                            </span>
+                          </div>
+
+                          <div className="text-xl sm:text-lg lg:text-xl font-extrabold font-mono text-white tabular-nums tracking-tight whitespace-nowrap">
+                            {slot.windowStartHM && slot.windowEndHM
+                              ? `${slot.windowStartHM} → ${slot.windowEndHM}`
+                              : slot.targetTimeHM}
+                          </div>
+                          <div className="text-[11px] font-mono text-violet-300">
+                            {slot.windowSpanMinutes
+                              ? `Anivo ${slot.targetTimeHM} · ≈ ${slot.targetTimeHMS} · ${slot.tourHint}`
+                              : `≈ ${slot.targetTimeHMS} · ${slot.tourHint}`}
+                          </div>
+
+                          {slot.entryStatusLabel && (
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded-full border text-[9px] font-mono font-extrabold ${
+                                isAvoid
+                                  ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
+                                  : 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                              }`}
+                            >
+                              {slot.entryStatusLabel}
+                            </span>
+                          )}
+
+                          <div className="pt-1.5 border-t border-white/10 space-y-0.5">
+                            <div className="text-[10px] text-violet-200">
+                              Vinavina gros cote :
+                            </div>
+                            <div className="text-sm font-extrabold font-mono text-pink-300">
+                              x{slot.projectedMin.toFixed(0)} – x{slot.projectedMax.toFixed(0)}
+                            </div>
+                            <div className="text-[10px] font-semibold text-emerald-300">
+                              {slot.tierLabel}
+                            </div>
+                            {slot.rngBaselineNote && (
+                              <div className="text-[9px] font-mono text-violet-300">
+                                {slot.rngBaselineNote}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="text-[10px] text-violet-300 leading-snug">
+                            {slot.riskNote}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Saved Big Odds Watch Log */}
+              {bigOddsSaved.length > 0 && (
+                <div className="pt-3 border-t border-violet-800/60 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-violet-300">
+                      Gros Cotes voatahiry ({bigOddsSaved.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setBigOddsSaved([])}
+                      className="text-[10px] text-rose-300 hover:text-rose-200 underline cursor-pointer"
+                    >
+                      Fafao
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {bigOddsSaved.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          const [hh, mm] = item.referenceTimeHM.split(':');
+                          if (hh && mm) {
+                            setBigOddsHour(hh);
+                            setBigOddsMinute(mm);
+                          }
+                          setBigOddsMultInput(String(item.referenceMultiplier));
+                        }}
+                        className="p-2.5 rounded-lg bg-[#110920] hover:bg-violet-950/50 border border-violet-800/60 text-left flex items-center justify-between gap-2 cursor-pointer"
+                      >
+                        <div className="font-mono text-xs">
+                          <span className="font-bold text-white">{item.referenceTimeHM}</span>
+                          <span className="text-pink-300 font-bold ml-2">
+                            {item.referenceMultiplier.toFixed(2)}x
+                          </span>
+                        </div>
+                        <div className="text-[10px] font-mono text-emerald-300 truncate">
+                          {item.slots
+                            .map((s) =>
+                              s.windowStartHM && s.windowEndHM
+                                ? `${s.windowStartHM}–${s.windowEndHM}`
+                                : s.targetTimeHM
+                            )
+                            .join(' · ')}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Existing Historique des Analyses */}
+            <section className="bg-[#1A1032] border border-violet-800/60 rounded-2xl p-5 sm:p-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-bold text-white">Historique des Analyses</h2>
+                  <p className="text-xs text-violet-300">
+                    {history.length} analyse(s) enregistrée(s)
+                  </p>
+                </div>
               {history.length > 0 && (
                 <button
                   type="button"
@@ -1024,7 +1910,12 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
                 {history.map((snap) => {
                   const boxes = snap.offsetBoxes ?? [];
                   const bestBox = boxes.find((b) => b.isBestOffset) ?? boxes[0];
-                  const hasUpgraded = Boolean(bestBox?.predictedTimeHMS && bestBox?.tourColor);
+                  const hasUpgraded = Boolean(
+                    bestBox?.predictedTimeHMS &&
+                      bestBox?.tourColor &&
+                      bestBox?.dynamicTarget &&
+                      bestBox?.minuteTourAnalysis
+                  );
                   return (
                     <div
                       key={snap.id}
@@ -1041,10 +1932,10 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
                         )}
                       </div>
                       {bestBox && (
-                        <div className="text-[11px] font-mono text-violet-200 flex items-center justify-between">
-                          <span className="text-emerald-300">Min {bestBox.minimumSafeMultiplier}x ({bestBox.minimumSafePct}%)</span>
-                          <span className="text-amber-300">Moyen {bestBox.moyenSafePct}%</span>
-                          <span className="text-rose-300">Risque {bestBox.risquePct}%</span>
+                        <div className="text-[11px] font-mono text-violet-200 flex flex-wrap items-center justify-between gap-1">
+                          <span className="text-emerald-300">Min {bestBox.minimumSafeMultiplier.toFixed(2)}x ({bestBox.minimumSafePct}%)</span>
+                          <span className="text-amber-300">Moyen {bestBox.moyenSafeMultiplier.toFixed(2)}x ({bestBox.moyenSafePct}%)</span>
+                          <span className="text-rose-300">Risque {bestBox.risqueMultiplier.toFixed(2)}x ({bestBox.risquePct}%)</span>
                         </div>
                       )}
                       <div className="flex items-center justify-between pt-2 border-t border-violet-900/60">
@@ -1070,7 +1961,8 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
                 })}
               </div>
             )}
-          </section>
+            </section>
+          </div>
         )}
       </main>
 
@@ -1203,6 +2095,25 @@ export function AviatorApp({ onBackToHub }: AviatorAppProps) {
           <span>Historique</span>
         </button>
       </nav>
+
+      <ClockTimePickerModal
+        isOpen={timePickerTarget !== null}
+        initialHour={timePickerTarget === 'bigOdds' ? bigOddsHour : hourInput}
+        initialMinute={timePickerTarget === 'bigOdds' ? bigOddsMinute : minuteInput}
+        onCancel={() => setTimePickerTarget(null)}
+        onConfirm={(h, m) => {
+          if (timePickerTarget === 'bigOdds') {
+            setBigOddsHour(h);
+            setBigOddsMinute(m);
+          } else {
+            setHourInput(h);
+            setMinuteInput(m);
+            setAnalyseError(null);
+            if (currentSnapshot) setIsDirty(true);
+          }
+          setTimePickerTarget(null);
+        }}
+      />
     </div>
   );
 }

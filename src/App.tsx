@@ -1,78 +1,116 @@
-import { ArrowRight } from 'lucide-react';
-import { useState } from 'react';
-import { AviatorApp, AviatorLogo } from './components/AviatorApp';
-import { PinkBallLogo, VirtuelFootballApp } from './components/VirtuelFootballApp';
+import { ArrowRight, Lock } from 'lucide-react';
+import { Suspense, lazy, useState } from 'react';
+import { AccessGate } from './components/AccessGate';
+
+const VirtuelFootballApp = lazy(() =>
+  import('./components/VirtuelFootballApp').then((m) => ({ default: m.VirtuelFootballApp }))
+);
+const AviatorApp = lazy(() =>
+  import('./components/AviatorApp').then((m) => ({ default: m.AviatorApp }))
+);
 
 type AppModule = 'hub' | 'virtuel' | 'aviator';
+const SESSION_UNLOCK_KEY = 'wiz_brayan_access_unlocked_v1';
+
+function ModuleFallback() {
+  return (
+    <div className="min-h-screen w-full bg-[#040C09] flex items-center justify-center">
+      <div className="w-8 h-8 rounded-full border-2 border-emerald-400/30 border-t-emerald-400 animate-spin" />
+    </div>
+  );
+}
 
 export default function App() {
+  const [unlocked, setUnlocked] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem(SESSION_UNLOCK_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [activeModule, setActiveModule] = useState<AppModule>('hub');
 
+  const handleUnlock = () => {
+    try {
+      window.sessionStorage.setItem(SESSION_UNLOCK_KEY, '1');
+    } catch {
+      // Ignore storage errors
+    }
+    setUnlocked(true);
+  };
+
+  const handleLock = () => {
+    try {
+      window.sessionStorage.removeItem(SESSION_UNLOCK_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    setActiveModule('hub');
+    setUnlocked(false);
+  };
+
+  if (!unlocked) {
+    return <AccessGate onUnlock={handleUnlock} />;
+  }
+
   if (activeModule === 'virtuel') {
-    return <VirtuelFootballApp onBackToHub={() => setActiveModule('hub')} />;
+    return (
+      <Suspense fallback={<ModuleFallback />}>
+        <VirtuelFootballApp onBackToHub={() => setActiveModule('hub')} />
+      </Suspense>
+    );
   }
 
   if (activeModule === 'aviator') {
-    return <AviatorApp onBackToHub={() => setActiveModule('hub')} />;
+    return (
+      <Suspense fallback={<ModuleFallback />}>
+        <AviatorApp onBackToHub={() => setActiveModule('hub')} />
+      </Suspense>
+    );
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
-      {/* Top Bar: clean 3-zone header */}
-      <header className="bg-white border-b border-slate-200">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
-          <div className="text-lg font-display font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-            Pronostic Pro Score
+    <div className="min-h-screen flex flex-col bg-[#040C09] text-slate-100">
+      {/* Compact Dark Header */}
+      <header className="bg-[#06120D] border-b border-emerald-500/20">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          <div className="text-base sm:text-lg font-display font-extrabold tracking-wide text-emerald-400 whitespace-nowrap shrink-0 [text-shadow:0_0_12px_rgba(52,211,153,0.45)]">
+            PREDUCTION WIZ BRAYAN
           </div>
 
-          <nav className="hidden sm:flex items-center gap-6 text-sm font-medium text-slate-600">
-            <button
-              type="button"
-              onClick={() => setActiveModule('virtuel')}
-              className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Virtuel Football
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveModule('aviator')}
-              className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Prédiction Aviator
-            </button>
-          </nav>
-
-          <div className="text-xs font-medium text-slate-500 whitespace-nowrap shrink-0">
-            2 Tableaux Séparés
-          </div>
+          <button
+            type="button"
+            onClick={handleLock}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/35 bg-[#0A1F16] hover:bg-[#102E21] text-xs font-semibold text-emerald-200 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+          >
+            <Lock className="w-3.5 h-3.5" />
+            <span>Verrouiller</span>
+          </button>
         </div>
       </header>
 
       {/* Main Two-Card Hub */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-14 flex flex-col justify-center space-y-8">
-        <div className="text-center max-w-2xl mx-auto space-y-2">
-          <h1 className="text-2xl sm:text-4xl font-display font-bold tracking-tight text-slate-900 text-balance">
-            Choisissez votre espace d'analyse
-          </h1>
-          <p className="text-sm sm:text-base text-slate-600">
-            Deux modules indépendants : ouvrez le calculateur Bet261 Virtuel Football ou le tableau statistique Prédiction Aviator.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
-          {/* Tableau 1: Virtuel Football */}
-          <article className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 flex flex-col items-center text-center justify-between gap-6">
-            <div className="space-y-5 flex flex-col items-center">
-              <PinkBallLogo sizeClass="w-36 h-36 sm:w-44 sm:h-44 rounded-full ring-4 ring-pink-200" />
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-pink-700">
-                  Tableau 1 · Bet261 Virtuel Simple
-                </div>
-                <h2 className="text-2xl font-display font-bold text-slate-900">
+      <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-12 flex flex-col justify-center">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-stretch">
+          {/* Virtuel Football */}
+          <article className="bg-[#071314] border border-amber-500/45 rounded-2xl p-6 flex flex-col items-center text-center justify-between gap-5 text-slate-100">
+            <div className="space-y-4 flex flex-col items-center">
+              <div className="w-32 h-32 sm:w-40 sm:h-40 rounded-3xl bg-[#091618] border border-amber-400/75 overflow-hidden shrink-0">
+                <img
+                  src="/assets/virtuel-logo.jpg"
+                  alt="Virtuel Football"
+                  width={160}
+                  height={160}
+                  decoding="async"
+                  className="w-full h-full object-cover"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="text-2xl font-display font-bold text-white">
                   Virtuel Football
                 </h2>
-                <p className="text-sm text-slate-600 max-w-sm">
-                  Prédictions en direct sur 5 ligues : English League, Madagascar League, Coupe du Monde, Coupe d'Afrique et Champions League avec cotes 1 X 2, Score Exact et Classement Live.
+                <p className="text-sm text-slate-300 max-w-xs">
+                  9 ligues en direct · Classement, résultats, stats & prédictions API.
                 </p>
               </div>
             </div>
@@ -80,26 +118,32 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveModule('virtuel')}
-              className="w-full min-h-[48px] px-6 py-3 bg-pink-600 hover:bg-pink-700 text-white text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="w-full min-h-[48px] px-6 py-3 bg-amber-500 hover:bg-amber-400 text-[#061012] text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <span>Ouvrir</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </article>
 
-          {/* Tableau 2: Prédiction Aviator (with Large Round Green Aviator Logo) */}
-          <article className="bg-[#140B24] border border-emerald-500/40 rounded-2xl p-6 sm:p-8 flex flex-col items-center text-center justify-between gap-6 text-[#F5F3FF]">
-            <div className="space-y-5 flex flex-col items-center">
-              <AviatorLogo sizeClass="w-36 h-36 sm:w-44 sm:h-44" />
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-emerald-400">
-                  Tableau 2 · AVIATOR PREDUTION
-                </div>
+          {/* Prédiction Aviator */}
+          <article className="bg-[#120A20] border border-emerald-500/45 rounded-2xl p-6 flex flex-col items-center text-center justify-between gap-5 text-[#F5F3FF]">
+            <div className="space-y-4 flex flex-col items-center">
+              <div className="w-32 h-32 sm:w-40 sm:h-40 rounded-full bg-[#091618] border-2 border-emerald-400/75 overflow-hidden shrink-0">
+                <img
+                  src="/assets/aviator-logo.jpg"
+                  alt="Prédiction Aviator"
+                  width={160}
+                  height={160}
+                  decoding="async"
+                  className="w-full h-full object-cover"
+                />
+              </div>
+              <div className="space-y-1.5">
                 <h2 className="text-2xl font-display font-bold text-white">
                   Prédiction Aviator
                 </h2>
-                <p className="text-sm text-violet-200/85 max-w-sm">
-                  Analyse statistique descriptive avec saisie manuelle H:M, cote de référence, répartition SAFE / MOYEN / RISQUE, historique et export JSON/CSV.
+                <p className="text-sm text-violet-200/85 max-w-xs">
+                  Analyse horaire H:M, SAFE / MOYEN / RISQUE & historique.
                 </p>
               </div>
             </div>
@@ -115,13 +159,6 @@ export default function App() {
           </article>
         </div>
       </main>
-
-      <footer className="border-t border-slate-200 bg-white py-4">
-        <div className="max-w-6xl mx-auto px-6 flex items-center justify-between text-xs text-slate-500">
-          <span>Pronostic Pro Score · Virtuel Football</span>
-          <span>PRÉDICTION AVIATOR · Analyse Statistique</span>
-        </div>
-      </footer>
     </div>
   );
 }
